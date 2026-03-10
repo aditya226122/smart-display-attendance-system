@@ -1,22 +1,20 @@
 """
 ESP32-CAM Face Recognition Script
 Detects and recognizes specific faces from stored images
+Works without serial port requirement
 """
 
 import cv2
-import serial
-import serial.tools.list_ports
-import time
 import urllib.request
 import numpy as np
 import os
 import pickle
 from pathlib import Path
+import time
+import socket
 
 # Configuration
 ESP32_IP = "192.168.4.1"  # Update this to your ESP32's IP
-SERIAL_PORT = 'COM8'
-BAUD_RATE = 9600
 
 # ============================================
 # STEP 1: Create folders for storing face images
@@ -160,7 +158,7 @@ class FaceRecognizer:
         return True
     
     def recognize_face(self, frame):
-        """Recognize faces in the frame - FIXED METHOD NAME"""
+        """Recognize faces in the frame"""
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         
         # Detect faces
@@ -193,28 +191,9 @@ class FaceRecognizer:
         return recognized_names, face_locations
 
 # ============================================
-# STEP 3: Initialize Serial Connection
-# ============================================
-print("Available COM ports:")
-ports = serial.tools.list_ports.comports()
-for port in ports:
-    print(f"  {port.device}: {port.description}")
-
-# Initialize serial connection
-ser = None
-try:
-    ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
-    time.sleep(2)
-    print(f"✅ Serial connected on {SERIAL_PORT} at {BAUD_RATE} baud")
-except Exception as e:
-    print(f"❌ Serial connection failed: {e}")
-    ser = None
-
-# ============================================
-# STEP 4: Initialize ESP32-CAM Connection
+# STEP 3: Initialize ESP32-CAM Connection
 # ============================================
 def test_connection(ip, port=80):
-    import socket
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(2)
@@ -224,21 +203,62 @@ def test_connection(ip, port=80):
     except:
         return False
 
+def find_esp32_cam():
+    """Try to find ESP32-CAM on common IP addresses"""
+    print("\n🔍 Looking for ESP32-CAM...")
+    
+    # Common IP addresses for ESP32-CAM
+    common_ips = [
+        "192.168.4.1",    # Default AP mode
+        "192.168.1.210",  # Common static IP
+        "192.168.0.210",  # Alternative
+        "192.168.1.100",  # Another common IP
+        "192.168.0.100",  # Alternative
+    ]
+    
+    # Also try to get local IP and scan nearby
+    try:
+        hostname = socket.gethostname()
+        local_ip = socket.gethostbyname(hostname)
+        ip_parts = local_ip.split('.')
+        if len(ip_parts) == 4:
+            # Add IPs in the same subnet
+            base_ip = f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}"
+            for i in range(200, 255):  # Scan common range
+                common_ips.append(f"{base_ip}.{i}")
+    except:
+        pass
+    
+    for ip in common_ips:
+        if test_connection(ip):
+            print(f"✅ Found ESP32-CAM at {ip}")
+            return ip
+    
+    print("❌ Could not find ESP32-CAM automatically")
+    print("   Please enter the IP address manually")
+    return None
+
+# Find ESP32-CAM automatically
+ESP32_IP = find_esp32_cam()
+
+if ESP32_IP is None:
+    ESP32_IP = input("Enter ESP32-CAM IP address: ").strip()
+
 print(f"\n🔍 Testing connection to ESP32-CAM at {ESP32_IP}...")
 if test_connection(ESP32_IP):
     print("✅ ESP32-CAM is reachable")
 else:
     print(f"❌ Cannot reach ESP32-CAM at {ESP32_IP}")
     print("   Check if you're connected to the right WiFi network")
-    print("   Trying alternative IPs...")
-    
-    # Try alternative IPs
-    alternative_ips = ["192.168.4.1", "192.168.1.210", "192.168.0.210"]
-    for ip in alternative_ips:
-        if test_connection(ip):
-            ESP32_IP = ip
-            print(f"✅ Found ESP32-CAM at {ESP32_IP}")
-            break
+    print("   Make sure ESP32-CAM is powered on")
+    retry = input("Try again? (y/n): ")
+    if retry.lower() == 'y':
+        ESP32_IP = input("Enter ESP32-CAM IP address: ").strip()
+        if not test_connection(ESP32_IP):
+            print("❌ Still cannot connect. Exiting...")
+            exit()
+    else:
+        exit()
 
 # Initialize video stream
 stream_url = f"http://{ESP32_IP}:81/stream"
@@ -255,7 +275,7 @@ def get_frame_from_esp32():
         return None
 
 # ============================================
-# STEP 5: Initialize Face Recognizer
+# STEP 4: Initialize Face Recognizer
 # ============================================
 recognizer = FaceRecognizer()
 
@@ -266,7 +286,8 @@ print("="*50)
 print("1. Start recognition with existing database")
 print("2. Add new faces to database from folder")
 print("3. Capture face from ESP32-CAM to add")
-choice = input("Enter your choice (1/2/3): ")
+print("4. Exit")
+choice = input("Enter your choice (1/2/3/4): ")
 
 if choice == '2':
     # Add faces from image files
@@ -290,6 +311,10 @@ elif choice == '3':
     # Capture face from ESP32-CAM
     print("\n📸 Capturing face from ESP32-CAM")
     print("Look at the camera and press SPACE to capture, ESC to cancel")
+    print("Press 'c' to capture multiple faces for the same person")
+    
+    capture_mode = 'single'  # 'single' or 'multiple'
+    current_name = ""
     
     while True:
         frame = get_frame_from_esp32()
@@ -300,31 +325,55 @@ elif choice == '3':
                 time.sleep(0.5)
                 continue
         
-        # Show frame
-        cv2.imshow("Capture Face - Press SPACE to capture", frame)
+        # Show frame with instructions
+        display_frame = frame.copy()
+        cv2.putText(display_frame, "SPACE: Capture | ESC: Exit | C: Multiple capture", 
+                   (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        
+        if capture_mode == 'multiple' and current_name:
+            cv2.putText(display_frame, f"Adding multiple faces for: {current_name}", 
+                       (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        
+        cv2.imshow("Capture Face", display_frame)
         
         key = cv2.waitKey(1) & 0xFF
         if key == ord(' '):  # Space key
-            name = input("\nEnter person's name: ")
-            if name:
-                recognizer.add_face(name, frame=frame)
-                print(f"✅ Added {name} to database")
+            if capture_mode == 'multiple' and current_name:
+                recognizer.add_face(current_name, frame=frame)
+                print(f"✅ Added additional face for {current_name}")
+            else:
+                name = input("\nEnter person's name: ")
+                if name:
+                    recognizer.add_face(name, frame=frame)
+                    print(f"✅ Added {name} to database")
+                    current_name = name
             break
+        elif key == ord('c'):  # 'C' key for multiple capture mode
+            capture_mode = 'multiple'
+            if not current_name:
+                current_name = input("\nEnter person's name for multiple captures: ")
+            print(f"📸 Multiple capture mode for {current_name} - Press SPACE to capture each face")
         elif key == 27:  # ESC key
             break
     
     cv2.destroyAllWindows()
 
+elif choice == '4':
+    print("Exiting...")
+    exit()
+
 # ============================================
-# STEP 6: Main Recognition Loop
+# STEP 5: Main Recognition Loop
 # ============================================
 print("\n🎯 Starting face recognition... Press 'q' to quit")
 print("-" * 50)
 
 last_status = ""
-stable_count = 0
 frame_count = 0
 no_frame_count = 0
+fps_time = time.time()
+fps_counter = 0
+fps = 0
 
 while True:
     # Get frame from ESP32-CAM
@@ -346,18 +395,22 @@ while True:
         print("❌ Failed to capture frame")
         break
 
-    # Process every 2nd frame
-    frame_count += 1
-    if frame_count % 2 != 0:
-        # Still show the frame
-        if frame is not None:
-            cv2.imshow("ESP32-CAM Face Recognition", frame)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
-        continue
+    # Calculate FPS
+    fps_counter += 1
+    if time.time() - fps_time >= 1.0:
+        fps = fps_counter
+        fps_counter = 0
+        fps_time = time.time()
 
-    # Recognize faces - USING CORRECT METHOD NAME: recognize_face()
-    names, face_locations = recognizer.recognize_face(frame)
+    # Process every 2nd frame for recognition (to save CPU)
+    frame_count += 1
+    if frame_count % 2 == 0:
+        # Recognize faces
+        names, face_locations = recognizer.recognize_face(frame)
+    else:
+        # Just display without recognition
+        names = []
+        face_locations = []
     
     # Draw results
     for i, (x, y, w, h, confidence) in enumerate(face_locations):
@@ -375,42 +428,29 @@ while True:
             cv2.putText(frame, label, (x, y-10),
                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     
-    # Determine overall status
+    # Determine overall status (for display only)
     if len(names) > 0:
         if any(name != "Unknown" for name in names):
             known_names = [name for name in names if name != "Unknown"]
-            status = f"KNOWN_FACE: {', '.join(known_names)}"
+            status = f"KNOWN: {', '.join(known_names)}"
         else:
-            status = "UNKNOWN_FACE"
+            status = "UNKNOWN FACE"
     else:
-        status = "NO_FACE"
-
-    # Send status via serial after stabilization
-    if status != last_status:
-        stable_count = 0
-        last_status = status
-    else:
-        stable_count += 1
-    
-    if stable_count >= 5 and ser and ser.is_open:  # Changed to >= for more frequent updates
-        try:
-            ser.write((status + "\n").encode())
-            print(f"📤 Sent: {status}")
-            stable_count = 0  # Reset to avoid repeated sends
-        except Exception as e:
-            print(f"❌ Serial write error: {e}")
+        status = "NO FACE"
 
     # Add information to frame
-    cv2.putText(frame, f"Status: {status[:30]}", (10, 30),
+    cv2.putText(frame, f"Status: {status}", (10, 30),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     
-    cv2.putText(frame, f"ESP32: {ESP32_IP}", (10, 60),
+    cv2.putText(frame, f"ESP32: {ESP32_IP}", (10, 55),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
     
-    cv2.putText(frame, f"Faces: {len(face_locations)}", (10, 80),
+    cv2.putText(frame, f"Faces: {len(face_locations)}", (10, 70),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
     
-    # Show FPS or frame count
+    cv2.putText(frame, f"FPS: {fps}", (10, 85),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    
     cv2.putText(frame, f"Frame: {frame_count}", (10, 100),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
 
@@ -424,7 +464,4 @@ while True:
 print("\n🧹 Cleaning up...")
 cap.release()
 cv2.destroyAllWindows()
-if ser and ser.is_open:
-    ser.close()
-    print("✅ Serial port closed")
 print("✅ Done!")
